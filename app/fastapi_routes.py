@@ -19,11 +19,14 @@ Fixes applied
 """
 
 import asyncio
+import hashlib
 import logging
+import secrets
 import uuid
 from typing import List, Optional
 
 import bcrypt
+import jwt
 from fastapi import APIRouter, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import RedirectResponse, HTMLResponse
 from pydantic import BaseModel, Field, model_validator
@@ -67,6 +70,72 @@ from app.utils.text_parser import extract_text
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+JWT_SECRET = os.getenv("JWT_SECRET", "dev-meeting-agent-jwt-secret-change-in-production")
+JWT_ALGORITHM = "HS256"
+TOKEN_ROTATION_HOURS = 24
+
+
+def _hash_one_time_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def _create_long_lived_jwt(
+    *,
+    user_id: str,
+    organization_id: str,
+    username: str,
+    role: str,
+    jti: str,
+    issued_at: datetime.datetime,
+) -> str:
+    payload = {
+        "sub": user_id,
+        "user_id": user_id,
+        "organization_id": organization_id,
+        "username": username,
+        "role": role,
+        "jti": jti,
+        "iat": int(issued_at.timestamp()),
+        "type": "pocketmate_long_lived",
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def _create_iframe_session_token(
+    *,
+    user_id: str,
+    organization_id: str,
+    username: str,
+    role: str,
+    issued_at: datetime.datetime,
+) -> str:
+    payload = {
+        "sub": user_id,
+        "user_id": user_id,
+        "organization_id": organization_id,
+        "username": username,
+        "role": role,
+        "jti": str(uuid.uuid4()),
+        "iat": int(issued_at.timestamp()),
+        "exp": int((issued_at + datetime.timedelta(minutes=15)).timestamp()),
+        "type": "iframe_session",
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def _decode_jwt(token: str, verify_exp: bool = True) -> dict:
+    try:
+        return jwt.decode(
+            token,
+            JWT_SECRET,
+            algorithms=[JWT_ALGORITHM],
+            options={"verify_exp": verify_exp},
+        )
+    except jwt.ExpiredSignatureError:
+        raise HTTPException(status_code=401, detail="Token has expired")
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail=f"Invalid token: {exc}")
 
 # ── Transient DB error types that are safe to retry ──────────────────────────
 # asyncpg raises plain ConnectionResetError / OSError when the underlying
@@ -335,17 +404,28 @@ async def query_agent(request: QueryRequest, organization_id: str = Query(...)):
 
 # ── Auth & Organisation Management ───────────────────────────────────────────
 
-class LoginRequest(BaseModel):
-    email: str
-    password: str
+class CreateOrganizationRequest(BaseModel):
+    organization_name: str
+    username: str
 
 
-class RegisterRequest(BaseModel):
-    org_name: str
-    admin_name: str
-    admin_email: str
-    admin_password: str
-    department_name: str
+class OnboardRequest(BaseModel):
+    organization_id: str
+    username: str
+    one_time_token: str
+
+
+class PocketMateSessionRequest(BaseModel):
+    token: str
+
+
+class AckTokenRequest(BaseModel):
+    token: str
+
+
+class IframeSessionRequest(BaseModel):
+    iframe_session_token: Optional[str] = None
+    token: Optional[str] = None
 
 
 class CreateDepartmentRequest(BaseModel):
@@ -353,11 +433,11 @@ class CreateDepartmentRequest(BaseModel):
 
 
 class CreateUserRequest(BaseModel):
-    name: str
-    email: str
-    password: str
-    role: str
-    department_id: str
+    username: str
+    name: Optional[str] = None
+    email: Optional[str] = None
+    role: str = "employee"
+    department_id: Optional[str] = None
 
 
 class UpdateUserDepartmentRequest(BaseModel):
@@ -381,137 +461,104 @@ async def _resolve_user_dept(session, user_id) -> str | None:
 
 
 def _user_dict(u, dept_id: str | None) -> dict:
+    full_name = f"{u.get('f_name') or ''} {u.get('l_name') or ''}".strip()
+    display_name = full_name or u.get("username") or u.get("email") or "User"
     return {
         "id": str(u["id"]),
-        "name": f"{u['f_name']} {u['l_name']}".strip(),
-        "email": u["email"],
-        "password": u["password"],
+        "username": u.get("username") or display_name,
+        "name": display_name,
+        "email": u.get("email"),
         "role": u["role"],
         "organizationId": str(u["organization_id"]),
         "departmentId": dept_id,
     }
 
 
-# ── Login ─────────────────────────────────────────────────────────────────────
+async def _build_session_payload(session, user_row) -> dict:
+    org_id = user_row["organization_id"]
+    user_id = user_row["id"]
 
-@router.post("/auth/login", summary="Authenticate a user and return session data")
-async def login_route(payload: LoginRequest):
-    async with async_session_factory() as session:
-        # 1. Fetch user by email
-        res = await session.execute(
-            text(
-                "SELECT id, f_name, l_name, email, password_hash, role, organization_id "
-                "FROM users WHERE email = :email"
-            ),
-            {"email": payload.email},
+    res_org = await session.execute(
+        text("SELECT name FROM organizations WHERE id = :id"),
+        {"id": org_id},
+    )
+    org_row = res_org.mappings().first()
+    org_name = org_row["name"] if org_row else "Unknown Organisation"
+
+    dept_id = await _resolve_user_dept(session, user_id)
+    dept_row = None
+    if dept_id:
+        res_dept = await session.execute(
+            text("SELECT id, name, organization_id FROM teams WHERE id = :id"),
+            {"id": uuid.UUID(dept_id)},
         )
-        user = res.mappings().first()
-        if not user:
-            raise HTTPException(status_code=400, detail="Invalid email or password")
+        dept_row = res_dept.mappings().first()
 
-        # 2. Verify password (bcrypt with plaintext fallback for dev seeds)
-        try:
-            valid = bcrypt.checkpw(
-                payload.password.encode("utf-8"),
-                user["password_hash"].encode("utf-8"),
-            )
-        except ValueError:
-            # Legacy plaintext password stored during early development
-            valid = user["password_hash"] == payload.password
+    res_depts = await session.execute(
+        text("SELECT id, name, organization_id FROM teams WHERE organization_id = :oid"),
+        {"oid": org_id},
+    )
+    depts_list = [
+        {"id": str(r["id"]), "name": r["name"], "organizationId": str(r["organization_id"])}
+        for r in res_depts.mappings().all()
+    ]
 
-        if not valid:
-            raise HTTPException(status_code=400, detail="Invalid email or password")
+    res_users = await session.execute(
+        text(
+            "SELECT id, f_name, l_name, username, email, role, organization_id "
+            "FROM users WHERE organization_id = :oid"
+        ),
+        {"oid": org_id},
+    )
+    users_list = []
+    for u in res_users.mappings().all():
+        u_dept = await _resolve_user_dept(session, u["id"])
+        users_list.append(_user_dict(u, u_dept))
 
-        org_id = user["organization_id"]
-        user_id = user["id"]
-
-        # 3. Organisation name
-        res_org = await session.execute(
-            text("SELECT name FROM organizations WHERE id = :id"),
-            {"id": org_id},
-        )
-        org_row = res_org.mappings().first()
-        org_name = org_row["name"] if org_row else "Unknown Organisation"
-
-        # 4. Logged-in user's active department (first team membership)
-        dept_id = await _resolve_user_dept(session, user_id)
-        dept_row = None
-        if dept_id:
-            res_dept = await session.execute(
-                text("SELECT id, name, organization_id FROM teams WHERE id = :id"),
-                {"id": uuid.UUID(dept_id)},
-            )
-            dept_row = res_dept.mappings().first()
-
-        # 5. All departments in the organisation
-        res_depts = await session.execute(
-            text("SELECT id, name, organization_id FROM teams WHERE organization_id = :oid"),
-            {"oid": org_id},
-        )
-        depts_list = [
-            {"id": str(r["id"]), "name": r["name"], "organizationId": str(r["organization_id"])}
-            for r in res_depts.mappings().all()
-        ]
-
-        # 6. All users in the organisation (with their departments)
-        res_users = await session.execute(
-            text(
-                "SELECT id, f_name, l_name, email, password_hash AS password, "
-                "role, organization_id FROM users WHERE organization_id = :oid"
-            ),
-            {"oid": org_id},
-        )
-        users_raw = res_users.mappings().all()
-        users_list = []
-        for u in users_raw:
-            u_dept = await _resolve_user_dept(session, u["id"])
-            users_list.append(_user_dict(u, u_dept))
-
-        return {
-            "user": {
-                "id": str(user_id),
-                "name": f"{user['f_name']} {user['l_name']}".strip(),
-                "email": user["email"],
-                "role": user["role"],
-                "organizationId": str(org_id),
-                "departmentId": dept_id,
-            },
-            "organization": {"id": str(org_id), "name": org_name},
-            "department": {
-                "id": str(dept_row["id"]),
-                "name": dept_row["name"],
-                "organizationId": str(dept_row["organization_id"]),
-            } if dept_row else None,
-            "users": users_list,
-            "departments": depts_list,
-        }
+    return {
+        "user": _user_dict(user_row, dept_id),
+        "organization": {"id": str(org_id), "name": org_name},
+        "department": {
+            "id": str(dept_row["id"]),
+            "name": dept_row["name"],
+            "organizationId": str(dept_row["organization_id"]),
+        } if dept_row else None,
+        "users": users_list,
+        "departments": depts_list,
+    }
 
 
-# ── Register organisation ─────────────────────────────────────────────────────
+# ── PocketMate Organization Creation, Onboarding & Crash-Safe JWT Handshake ───
 
-@router.post("/auth/register", status_code=201, summary="Register a new organisation with an admin user")
-async def register_route(payload: RegisterRequest):
+@router.post("/api/auth/create-organization", status_code=201, summary="Create a new organization and initial admin user")
+@router.post("/auth/create-organization", status_code=201, include_in_schema=False)
+async def create_organization_route(payload: CreateOrganizationRequest):
+    org_name = payload.organization_name.strip()
+    username = payload.username.strip()
+    if not org_name or not username:
+        raise HTTPException(status_code=400, detail="organization_name and username are required")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+    org_id = uuid.uuid4()
+    dept_id = uuid.uuid4()
+    admin_id = uuid.uuid4()
+    jti = str(uuid.uuid4())
+
+    token = _create_long_lived_jwt(
+        user_id=str(admin_id),
+        organization_id=str(org_id),
+        username=username,
+        role="admin",
+        jti=jti,
+        issued_at=now,
+    )
+
     async with async_session_factory() as session:
         async with session.begin():
-            # Guard: unique email
-            res = await session.execute(
-                text("SELECT 1 FROM users WHERE email = :email LIMIT 1"),
-                {"email": payload.admin_email},
-            )
-            if res.scalar():
-                raise HTTPException(status_code=400, detail="Email is already registered")
-
-            org_id = uuid.uuid4()
-            dept_id = uuid.uuid4()
-            admin_id = uuid.uuid4()
-
-            # Insert organisation
             await session.execute(
                 text("INSERT INTO organizations (id, name) VALUES (:id, :name)"),
-                {"id": org_id, "name": payload.org_name},
+                {"id": org_id, "name": org_name},
             )
-
-            # Insert initial department (team)
             await session.execute(
                 text(
                     "INSERT INTO teams (id, organization_id, name, description) "
@@ -520,83 +567,279 @@ async def register_route(payload: RegisterRequest):
                 {
                     "id": dept_id,
                     "oid": org_id,
-                    "name": payload.department_name,
-                    "desc": f"{payload.department_name} department",
+                    "name": "General",
+                    "desc": "Default department",
                 },
             )
-
-            # Split name
-            name_parts = payload.admin_name.strip().split(None, 1)
-            f_name = name_parts[0] if name_parts else ""
-            l_name = name_parts[1] if len(name_parts) > 1 else ""
-
-            hashed_pw = bcrypt.hashpw(
-                payload.admin_password.encode("utf-8"), bcrypt.gensalt()
-            ).decode("utf-8")
-
-            # Insert admin user
             await session.execute(
                 text(
-                    "INSERT INTO users (id, organization_id, f_name, l_name, email, password_hash, role) "
-                    "VALUES (:id, :oid, :f, :l, :email, :pw, 'admin'::user_role)"
+                    "INSERT INTO users (id, organization_id, f_name, l_name, username, role, current_token_jti, token_created_at) "
+                    "VALUES (:id, :oid, :f, '', :username, 'admin'::user_role, :jti, :token_created_at)"
                 ),
                 {
                     "id": admin_id,
                     "oid": org_id,
-                    "f": f_name,
-                    "l": l_name,
-                    "email": payload.admin_email,
-                    "pw": hashed_pw,
+                    "f": username,
+                    "username": username,
+                    "jti": jti,
+                    "token_created_at": now,
                 },
             )
-
-            # Link admin → department
             await session.execute(
                 text("INSERT INTO team_members (team_id, user_id) VALUES (:tid, :uid)"),
                 {"tid": dept_id, "uid": admin_id},
             )
 
-        # Re-fetch for correct response format (outside the begin() block)
-        res_depts = await session.execute(
-            text("SELECT id, name, organization_id FROM teams WHERE organization_id = :oid"),
-            {"oid": org_id},
-        )
-        depts_list = [
-            {"id": str(r["id"]), "name": r["name"], "organizationId": str(r["organization_id"])}
-            for r in res_depts.mappings().all()
-        ]
+    return {
+        "organization_id": str(org_id),
+        "username": username,
+        "token": token,
+        "token_created_at": now.isoformat(),
+    }
 
-        res_users = await session.execute(
+
+@router.post("/api/auth/onboard", summary="Onboard a user using an admin-generated one-time token")
+@router.post("/auth/onboard", include_in_schema=False)
+async def onboard_route(payload: OnboardRequest):
+    username = payload.username.strip()
+    raw_ott = payload.one_time_token.strip()
+    if not username or not raw_ott:
+        raise HTTPException(status_code=400, detail="organization_id, username, and one_time_token are required")
+
+    try:
+        org_uuid = uuid.UUID(payload.organization_id.strip())
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid organization_id format")
+
+    token_hash = _hash_one_time_token(raw_ott)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    new_jti = str(uuid.uuid4())
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            res_user = await session.execute(
+                text(
+                    "SELECT id, organization_id, username, role "
+                    "FROM users WHERE organization_id = :oid AND username = :username"
+                ),
+                {"oid": org_uuid, "username": username},
+            )
+            user_row = res_user.mappings().first()
+            if not user_row:
+                raise HTTPException(status_code=401, detail="Invalid organization, username, or one-time token")
+
+            res_ott = await session.execute(
+                text(
+                    "SELECT id, used FROM one_time_tokens "
+                    "WHERE user_id = :uid AND organization_id = :oid AND token_hash = :th "
+                    "FOR UPDATE"
+                ),
+                {"uid": user_row["id"], "oid": org_uuid, "th": token_hash},
+            )
+            ott_row = res_ott.mappings().first()
+            if not ott_row or ott_row["used"]:
+                raise HTTPException(status_code=401, detail="Invalid or already used one-time token")
+
+            await session.execute(
+                text("UPDATE one_time_tokens SET used = TRUE, used_at = :now WHERE id = :id"),
+                {"now": now, "id": ott_row["id"]},
+            )
+
+            long_lived_token = _create_long_lived_jwt(
+                user_id=str(user_row["id"]),
+                organization_id=str(org_uuid),
+                username=user_row["username"],
+                role=user_row["role"],
+                jti=new_jti,
+                issued_at=now,
+            )
+
+            await session.execute(
+                text(
+                    "UPDATE users SET current_token_jti = :jti, pending_token_jti = NULL, token_created_at = :now "
+                    "WHERE id = :uid"
+                ),
+                {"jti": new_jti, "now": now, "uid": user_row["id"]},
+            )
+
+    return {
+        "organization_id": str(org_uuid),
+        "username": username,
+        "token": long_lived_token,
+        "token_created_at": now.isoformat(),
+    }
+
+
+@router.post("/api/auth/pocketmate-session", summary="Verify PocketMate JWT with crash-safe 24-hour rotation")
+@router.post("/auth/pocketmate-session", include_in_schema=False)
+async def pocketmate_session_route(payload: PocketMateSessionRequest):
+    claims = _decode_jwt(payload.token, verify_exp=False)
+    jti = claims.get("jti")
+    user_id_str = claims.get("user_id") or claims.get("sub")
+    if not jti or not user_id_str:
+        raise HTTPException(status_code=401, detail="Invalid token claims")
+
+    try:
+        user_uuid = uuid.UUID(user_id_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid user_id in token")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            res = await session.execute(
+                text(
+                    "SELECT id, organization_id, username, f_name, role, "
+                    "current_token_jti, pending_token_jti, token_created_at "
+                    "FROM users WHERE id = :uid FOR UPDATE"
+                ),
+                {"uid": user_uuid},
+            )
+            user_row = res.mappings().first()
+            if not user_row:
+                raise HTTPException(status_code=401, detail="User not found")
+
+            username = user_row["username"] or user_row["f_name"] or ""
+            org_id_str = str(user_row["organization_id"])
+            role = user_row["role"]
+
+            # Crash-safe verification
+            if user_row["pending_token_jti"] and jti == user_row["pending_token_jti"]:
+                # Previous ACK was lost; promote pending -> current
+                await session.execute(
+                    text(
+                        "UPDATE users SET current_token_jti = :jti, pending_token_jti = NULL, token_created_at = :now "
+                        "WHERE id = :uid"
+                    ),
+                    {"jti": jti, "now": now, "uid": user_uuid},
+                )
+                effective_created_at = now
+            elif user_row["current_token_jti"] and jti == user_row["current_token_jti"]:
+                effective_created_at = user_row["token_created_at"]
+            else:
+                raise HTTPException(status_code=401, detail="Token is revoked or unrecognized")
+
+            if effective_created_at is not None and effective_created_at.tzinfo is None:
+                effective_created_at = effective_created_at.replace(tzinfo=datetime.timezone.utc)
+
+            needs_rotation = (
+                effective_created_at is None
+                or (now - effective_created_at) >= datetime.timedelta(hours=TOKEN_ROTATION_HOURS)
+            )
+
+            iframe_session_token = _create_iframe_session_token(
+                user_id=str(user_uuid),
+                organization_id=org_id_str,
+                username=username,
+                role=role,
+                issued_at=now,
+            )
+
+            if needs_rotation:
+                new_jti = str(uuid.uuid4())
+                new_token = _create_long_lived_jwt(
+                    user_id=str(user_uuid),
+                    organization_id=org_id_str,
+                    username=username,
+                    role=role,
+                    jti=new_jti,
+                    issued_at=now,
+                )
+                # Store only in pending_token_jti until ACK arrives
+                await session.execute(
+                    text("UPDATE users SET pending_token_jti = :new_jti WHERE id = :uid"),
+                    {"new_jti": new_jti, "uid": user_uuid},
+                )
+                return {
+                    "valid": True,
+                    "rotated": True,
+                    "new_token": new_token,
+                    "token_created_at": now.isoformat(),
+                    "iframe_session_token": iframe_session_token,
+                }
+
+            return {
+                "valid": True,
+                "rotated": False,
+                "iframe_session_token": iframe_session_token,
+            }
+
+
+@router.post("/api/auth/ack-token", summary="Acknowledge a rotated PocketMate JWT token")
+@router.post("/auth/ack-token", include_in_schema=False)
+async def ack_token_route(payload: AckTokenRequest):
+    claims = _decode_jwt(payload.token, verify_exp=False)
+    jti = claims.get("jti")
+    user_id_str = claims.get("user_id") or claims.get("sub")
+    if not jti or not user_id_str:
+        raise HTTPException(status_code=401, detail="Invalid token claims")
+
+    try:
+        user_uuid = uuid.UUID(user_id_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid user_id in token")
+
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    async with async_session_factory() as session:
+        async with session.begin():
+            res = await session.execute(
+                text("SELECT pending_token_jti FROM users WHERE id = :uid FOR UPDATE"),
+                {"uid": user_uuid},
+            )
+            user_row = res.mappings().first()
+            if not user_row or not user_row["pending_token_jti"] or jti != user_row["pending_token_jti"]:
+                raise HTTPException(status_code=401, detail="Pending token mismatch")
+
+            await session.execute(
+                text(
+                    "UPDATE users SET current_token_jti = :jti, pending_token_jti = NULL, token_created_at = :now "
+                    "WHERE id = :uid"
+                ),
+                {"jti": jti, "now": now, "uid": user_uuid},
+            )
+
+    return {"acknowledged": True}
+
+
+@router.post("/api/auth/iframe-session", summary="Exchange an iframe_session_token for full frontend session data")
+@router.post("/auth/iframe-session", include_in_schema=False)
+async def iframe_session_route(payload: IframeSessionRequest):
+    raw_token = payload.iframe_session_token or payload.token
+    if not raw_token:
+        raise HTTPException(status_code=400, detail="iframe_session_token is required")
+
+    # Peek unverified or decode with exp check; long-lived tokens have no exp so verify_exp=True still passes
+    claims = _decode_jwt(raw_token, verify_exp=True)
+    user_id_str = claims.get("user_id") or claims.get("sub")
+    if not user_id_str:
+        raise HTTPException(status_code=401, detail="Invalid token claims")
+
+    try:
+        user_uuid = uuid.UUID(user_id_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid user_id in token")
+
+    async with async_session_factory() as session:
+        res = await session.execute(
             text(
-                "SELECT id, f_name, l_name, email, password_hash AS password, "
-                "role, organization_id FROM users WHERE organization_id = :oid"
+                "SELECT id, f_name, l_name, username, email, role, organization_id, "
+                "current_token_jti, pending_token_jti "
+                "FROM users WHERE id = :uid"
             ),
-            {"oid": org_id},
+            {"uid": user_uuid},
         )
-        users_raw = res_users.mappings().all()
-        users_list = []
-        for u in users_raw:
-            u_dept = await _resolve_user_dept(session, u["id"])
-            users_list.append(_user_dict(u, u_dept))
+        user_row = res.mappings().first()
+        if not user_row:
+            raise HTTPException(status_code=401, detail="User not found")
 
-        return {
-            "user": {
-                "id": str(admin_id),
-                "name": payload.admin_name,
-                "email": payload.admin_email,
-                "role": "admin",
-                "organizationId": str(org_id),
-                "departmentId": str(dept_id),
-            },
-            "organization": {"id": str(org_id), "name": payload.org_name},
-            "department": {
-                "id": str(dept_id),
-                "name": payload.department_name,
-                "organizationId": str(org_id),
-            },
-            "users": users_list,
-            "departments": depts_list,
-        }
+        if claims.get("type") == "pocketmate_long_lived":
+            jti = claims.get("jti")
+            if jti not in (user_row["current_token_jti"], user_row["pending_token_jti"]):
+                raise HTTPException(status_code=401, detail="Token is revoked or unrecognized")
+
+        return await _build_session_payload(session, user_row)
 
 
 # ── Departments ───────────────────────────────────────────────────────────────
@@ -646,59 +889,95 @@ async def get_department_meetings_route(dept_id: str):
 
 # ── Users ─────────────────────────────────────────────────────────────────────
 
-@router.post("/users", summary="Create a new user in an organisation")
+@router.post("/users", summary="Create a new user in an organisation with a one-time onboarding token")
 async def create_user_route(
     payload: CreateUserRequest,
     organization_id: str = Query(...),
 ):
+    username = payload.username.strip()
+    if not username:
+        raise HTTPException(status_code=400, detail="Username is required")
+
+    org_uuid = uuid.UUID(organization_id)
+    email = payload.email.strip() if payload.email and payload.email.strip() else None
+    display_name = payload.name.strip() if payload.name and payload.name.strip() else username
+    name_parts = display_name.split(None, 1)
+    f_name = name_parts[0] if name_parts else username
+    l_name = name_parts[1] if len(name_parts) > 1 else ""
+    db_role = "admin" if payload.role == "admin" else "employee"
+
+    raw_ott = secrets.token_urlsafe(32)
+    ott_hash = _hash_one_time_token(raw_ott)
+
     async with async_session_factory() as session:
         async with session.begin():
-            # Guard: unique email
-            res = await session.execute(
-                text("SELECT 1 FROM users WHERE email = :email LIMIT 1"),
-                {"email": payload.email},
+            res_u = await session.execute(
+                text(
+                    "SELECT 1 FROM users WHERE organization_id = :oid AND username = :username LIMIT 1"
+                ),
+                {"oid": org_uuid, "username": username},
             )
-            if res.scalar():
-                raise HTTPException(status_code=400, detail="A user with this email already exists")
+            if res_u.scalar():
+                raise HTTPException(status_code=400, detail="A user with this username already exists in the organization")
+
+            if email:
+                res_e = await session.execute(
+                    text("SELECT 1 FROM users WHERE email = :email LIMIT 1"),
+                    {"email": email},
+                )
+                if res_e.scalar():
+                    raise HTTPException(status_code=400, detail="A user with this email already exists")
 
             user_id = uuid.uuid4()
-            name_parts = payload.name.strip().split(None, 1)
-            f_name = name_parts[0] if name_parts else ""
-            l_name = name_parts[1] if len(name_parts) > 1 else ""
-            db_role = "admin" if payload.role == "admin" else "employee"
-
-            hashed_pw = bcrypt.hashpw(
-                payload.password.encode("utf-8"), bcrypt.gensalt()
-            ).decode("utf-8")
-
             await session.execute(
                 text(
-                    "INSERT INTO users (id, organization_id, f_name, l_name, email, password_hash, role) "
-                    "VALUES (:id, :oid, :f, :l, :email, :pw, CAST(:role AS user_role))"
+                    "INSERT INTO users (id, organization_id, f_name, l_name, username, email, role) "
+                    "VALUES (:id, :oid, :f, :l, :username, :email, CAST(:role AS user_role))"
                 ),
                 {
                     "id": user_id,
-                    "oid": uuid.UUID(organization_id),
+                    "oid": org_uuid,
                     "f": f_name,
                     "l": l_name,
-                    "email": payload.email,
-                    "pw": hashed_pw,
+                    "username": username,
+                    "email": email,
                     "role": db_role,
                 },
             )
+
             await session.execute(
-                text("INSERT INTO team_members (team_id, user_id) VALUES (:tid, :uid)"),
-                {"tid": uuid.UUID(payload.department_id), "uid": user_id},
+                text(
+                    "INSERT INTO one_time_tokens (user_id, organization_id, token_hash, used) "
+                    "VALUES (:uid, :oid, :th, FALSE)"
+                ),
+                {"uid": user_id, "oid": org_uuid, "th": ott_hash},
             )
+
+            assigned_dept_id = payload.department_id
+            if not assigned_dept_id:
+                res_dept = await session.execute(
+                    text("SELECT id FROM teams WHERE organization_id = :oid LIMIT 1"),
+                    {"oid": org_uuid},
+                )
+                first_dept = res_dept.scalar()
+                assigned_dept_id = str(first_dept) if first_dept else None
+
+            if assigned_dept_id:
+                await session.execute(
+                    text("INSERT INTO team_members (team_id, user_id) VALUES (:tid, :uid)"),
+                    {"tid": uuid.UUID(assigned_dept_id), "uid": user_id},
+                )
 
     return {
         "id": str(user_id),
-        "name": payload.name,
-        "email": payload.email,
-        "password": payload.password,          # return raw pw so UI can cache it
+        "username": username,
+        "name": display_name,
+        "email": email,
         "role": db_role,
         "organizationId": organization_id,
-        "departmentId": payload.department_id,
+        "organization_id": organization_id,
+        "departmentId": assigned_dept_id,
+        "one_time_token": raw_ott,
     }
 
 
@@ -718,39 +997,48 @@ async def update_user_department_route(user_id: str, payload: UpdateUserDepartme
 
 
 class DeleteRequest(BaseModel):
-    admin_email: str
-    password: str
+    admin_user_id: Optional[str] = None
+    admin_email: Optional[str] = None
+    password: Optional[str] = None
+
+
+async def _verify_admin_for_delete(session, payload: DeleteRequest):
+    if payload.admin_user_id:
+        res_admin = await session.execute(
+            text("SELECT id, role, organization_id FROM users WHERE id = :id"),
+            {"id": uuid.UUID(payload.admin_user_id)},
+        )
+        admin = res_admin.mappings().first()
+        if not admin or admin["role"] != "admin":
+            raise HTTPException(status_code=403, detail="Unauthorized: Only admins can perform this action")
+        return admin
+
+    if payload.admin_email and payload.password:
+        res_admin = await session.execute(
+            text("SELECT id, password_hash, role, organization_id FROM users WHERE email = :email"),
+            {"email": payload.admin_email},
+        )
+        admin = res_admin.mappings().first()
+        if not admin or admin["role"] != "admin":
+            raise HTTPException(status_code=403, detail="Unauthorized: Only admins can perform this action")
+        try:
+            valid = bool(admin["password_hash"]) and bcrypt.checkpw(
+                payload.password.encode("utf-8"),
+                admin["password_hash"].encode("utf-8"),
+            )
+        except ValueError:
+            valid = admin["password_hash"] == payload.password
+        if not valid:
+            raise HTTPException(status_code=400, detail="Invalid admin password")
+        return admin
+
+    raise HTTPException(status_code=403, detail="Admin authorization required")
 
 
 @router.delete("/users/{user_id}", summary="Delete an employee user")
 async def delete_user_route(user_id: str, payload: DeleteRequest):
-    admin_email = payload.admin_email
-    password = payload.password
-
     async with async_session_factory() as session:
-        # 1. Fetch admin user
-        res_admin = await session.execute(
-            text(
-                "SELECT id, password_hash, role, organization_id "
-                "FROM users WHERE email = :email"
-            ),
-            {"email": admin_email},
-        )
-        admin = res_admin.mappings().first()
-        if not admin or admin["role"] != "admin":
-            raise HTTPException(status_code=403, detail="Unauthorized: Only admins can delete users")
-
-        # Verify password
-        try:
-            valid = bcrypt.checkpw(
-                password.encode("utf-8"),
-                admin["password_hash"].encode("utf-8"),
-            )
-        except ValueError:
-            valid = admin["password_hash"] == password
-
-        if not valid:
-            raise HTTPException(status_code=400, detail="Invalid admin password")
+        admin = await _verify_admin_for_delete(session, payload)
 
         # 2. Check target user
         user_uuid = uuid.UUID(user_id) if isinstance(user_id, str) else user_id
@@ -781,33 +1069,8 @@ async def delete_user_route(user_id: str, payload: DeleteRequest):
 
 @router.delete("/departments/{dept_id}", summary="Delete a department")
 async def delete_department_route(dept_id: str, payload: DeleteRequest):
-    admin_email = payload.admin_email
-    password = payload.password
-
     async with async_session_factory() as session:
-        # 1. Fetch admin user
-        res_admin = await session.execute(
-            text(
-                "SELECT password_hash, role, organization_id "
-                "FROM users WHERE email = :email"
-            ),
-            {"email": admin_email},
-        )
-        admin = res_admin.mappings().first()
-        if not admin or admin["role"] != "admin":
-            raise HTTPException(status_code=403, detail="Unauthorized: Only admins can delete departments")
-
-        # Verify password
-        try:
-            valid = bcrypt.checkpw(
-                password.encode("utf-8"),
-                admin["password_hash"].encode("utf-8"),
-            )
-        except ValueError:
-            valid = admin["password_hash"] == password
-
-        if not valid:
-            raise HTTPException(status_code=400, detail="Invalid admin password")
+        admin = await _verify_admin_for_delete(session, payload)
 
         # 2. Check target department (team)
         dept_uuid = uuid.UUID(dept_id) if isinstance(dept_id, str) else dept_id
