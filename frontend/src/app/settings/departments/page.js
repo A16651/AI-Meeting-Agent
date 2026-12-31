@@ -11,7 +11,6 @@ export default function DepartmentManagementPage() {
   // Delete Department Modal States
   const [deleteDeptId, setDeleteDeptId] = useState(null);
   const [deleteDeptName, setDeleteDeptName] = useState('');
-  const [passwordConfirm, setPasswordConfirm] = useState('');
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -35,23 +34,16 @@ export default function DepartmentManagementPage() {
   const triggerDeleteDepartment = (deptId, deptName) => {
     setDeleteDeptId(deptId);
     setDeleteDeptName(deptName);
-    setPasswordConfirm('');
     setShowDeleteModal(true);
   };
 
   const handleConfirmDeleteDepartment = async (e) => {
     e.preventDefault();
-    if (!passwordConfirm.trim()) {
-      addToast('Password is required to delete departments', 'warning');
-      return;
-    }
-
     setIsDeleting(true);
     try {
-      await deleteDepartmentInContext(deleteDeptId, passwordConfirm);
+      await deleteDepartmentInContext(deleteDeptId);
       addToast(`Department "${deleteDeptName}" has been successfully deleted!`, 'success');
       setShowDeleteModal(false);
-      window.location.reload();
     } catch (err) {
       addToast(err.message || 'Failed to delete department', 'error');
     } finally {
@@ -215,28 +207,11 @@ export default function DepartmentManagementPage() {
                 Confirm Department Deletion
               </h3>
               <p style={{ fontSize: '13px', color: 'var(--text-secondary)', lineHeight: 1.5 }}>
-                Are you sure you want to delete department <strong>{deleteDeptName}</strong>? This action cannot be undone. Please enter your administrator password to authenticate:
+                Are you sure you want to delete department <strong>{deleteDeptName}</strong>? This action cannot be undone.
               </p>
             </div>
 
             <form onSubmit={handleConfirmDeleteDepartment} style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              <input
-                type="password"
-                placeholder="Enter admin password"
-                value={passwordConfirm}
-                onChange={(e) => setPasswordConfirm(e.target.value)}
-                autoFocus
-                style={{
-                  padding: '12px 14px',
-                  borderRadius: '8px',
-                  border: '1px solid var(--border-primary)',
-                  background: 'var(--bg-input)',
-                  color: 'var(--text-primary)',
-                  fontSize: '14px',
-                  outline: 'none',
-                  width: '100%'
-                }}
-              />
 
               <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
                 <button

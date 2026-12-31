@@ -85,19 +85,51 @@ async def init_db():
                 organization_id UUID          NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
                 f_name          VARCHAR(100),
                 l_name          VARCHAR(100),
-                email           VARCHAR(255)  UNIQUE NOT NULL,
-                password_hash   VARCHAR(255)  NOT NULL,
+                username        VARCHAR(255)  NULL,
+                email           VARCHAR(255)  UNIQUE NULL,
+                password_hash   VARCHAR(255)  NULL,
                 role            user_role     NOT NULL
             );
         """))
 
-        # Add Google connection columns to users table
+        # Safe migrations for existing users table
+        await conn.execute(text("""
+            ALTER TABLE users
+            ALTER COLUMN email DROP NOT NULL,
+            ALTER COLUMN password_hash DROP NOT NULL;
+        """))
+
+        # Add Google connection and PocketMate JWT handshake columns to users table
         await conn.execute(text("""
             ALTER TABLE users 
+            ADD COLUMN IF NOT EXISTS username VARCHAR(255) NULL,
+            ADD COLUMN IF NOT EXISTS current_token_jti VARCHAR(255) NULL,
+            ADD COLUMN IF NOT EXISTS pending_token_jti VARCHAR(255) NULL,
+            ADD COLUMN IF NOT EXISTS token_created_at TIMESTAMP WITH TIME ZONE NULL,
             ADD COLUMN IF NOT EXISTS google_refresh_token VARCHAR(512) NULL,
             ADD COLUMN IF NOT EXISTS google_connected BOOLEAN DEFAULT FALSE,
             ADD COLUMN IF NOT EXISTS google_email VARCHAR(255) NULL;
         """))
+
+        await conn.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_users_org_username
+            ON users(organization_id, username)
+            WHERE username IS NOT NULL;
+        """))
+
+        # 2b. one_time_tokens for admin-generated onboarding tokens
+        await conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS one_time_tokens (
+                id              UUID                     PRIMARY KEY DEFAULT gen_random_uuid(),
+                user_id         UUID                     NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                organization_id UUID                     NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+                token_hash      VARCHAR(64)              UNIQUE NOT NULL,
+                used            BOOLEAN                  NOT NULL DEFAULT FALSE,
+                created_at      TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                used_at         TIMESTAMP WITH TIME ZONE NULL
+            );
+        """))
+        await conn.execute(text("CREATE INDEX IF NOT EXISTS idx_one_time_tokens_user_id ON one_time_tokens(user_id);"))
 
         # 3. teams
         await conn.execute(text("""

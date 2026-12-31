@@ -21,7 +21,7 @@ function getInitials(name) {
 }
 
 function LayoutWrapper({ children }) {
-  const { user, loading, organization, logout } = useAuth();
+  const { user, loading, organization } = useAuth();
   const { addToast } = useToast();
   const pathname = usePathname();
   const router = useRouter();
@@ -32,19 +32,11 @@ function LayoutWrapper({ children }) {
 
   const toggleSidebar = () => setSidebarOpen((p) => !p);
 
-  const isAuthPage = pathname === '/login' || pathname === '/register';
-
   useEffect(() => {
-    if (!loading) {
-      if (!user && !isAuthPage) {
-        router.replace('/login');
-      } else if (user && isAuthPage) {
-        router.replace('/');
-      } else if (user && user.role === 'employee' && pathname.startsWith('/settings')) {
-        router.replace('/');
-      }
+    if (!loading && user && user.role === 'employee' && pathname.startsWith('/settings')) {
+      router.replace('/');
     }
-  }, [user, loading, pathname, isAuthPage, router]);
+  }, [user, loading, pathname, router]);
 
   const [googleConnected, setGoogleConnected] = useState(false);
   const [showScheduleModal, setShowScheduleModal] = useState(false);
@@ -79,7 +71,7 @@ function LayoutWrapper({ children }) {
     }
   }, [organization?.id, user?.id]);
 
-  // Google popup OAuth listener
+  // Google popup/tab OAuth listener + focus re-check for new-tab flow
   useEffect(() => {
     const handleOAuthMessage = (event) => {
       if (event.data === 'google-connected') {
@@ -89,23 +81,37 @@ function LayoutWrapper({ children }) {
         checkGoogleConnection();
       }
     };
+    const handleFocus = () => {
+      if (user?.id && !googleConnected) {
+        checkGoogleConnection();
+      }
+    };
     window.addEventListener('message', handleOAuthMessage);
-    return () => window.removeEventListener('message', handleOAuthMessage);
-  }, [user?.id, addToast]);
+    window.addEventListener('focus', handleFocus);
+    return () => {
+      window.removeEventListener('message', handleOAuthMessage);
+      window.removeEventListener('focus', handleFocus);
+    };
+  }, [user?.id, googleConnected, addToast]);
 
   const handleScheduleClick = () => {
     if (googleConnected) {
       setShowScheduleModal(true);
     } else {
-      const width = 600;
-      const height = 700;
-      const left = window.screen.width / 2 - width / 2;
-      const top = window.screen.height / 2 - height / 2;
-      window.open(
-        `/api/auth/google/login?user_id=${user?.id}`,
-        'Google OAuth Connect',
-        `width=${width},height=${height},left=${left},top=${top}`
-      );
+      const authUrl = `/api/auth/google/login?user_id=${user?.id}`;
+      if (window.self !== window.top) {
+        window.open(authUrl, '_blank', 'noopener,noreferrer');
+      } else {
+        const width = 600;
+        const height = 700;
+        const left = window.screen.width / 2 - width / 2;
+        const top = window.screen.height / 2 - height / 2;
+        window.open(
+          authUrl,
+          'Google OAuth Connect',
+          `width=${width},height=${height},left=${left},top=${top}`
+        );
+      }
     }
   };
 
@@ -164,19 +170,25 @@ function LayoutWrapper({ children }) {
     );
   }
 
-  // If not logged in and trying to access protected page, show loading state while redirecting
-  if (!user && !isAuthPage) {
-    return null;
-  }
-
-  // If logged in and trying to access login/register, show loading state while redirecting
-  if (user && isAuthPage) {
-    return null;
-  }
-
-  // Render auth pages full-screen without sidebar and widgets
-  if (isAuthPage) {
-    return <main style={{ minHeight: '100vh' }}>{children}</main>;
+  // If not authenticated via PocketMate, show simple centered message
+  if (!user) {
+    return (
+      <div style={{
+        display: 'flex',
+        height: '100vh',
+        width: '100vw',
+        alignItems: 'center',
+        justifyContent: 'center',
+        background: 'var(--bg-primary)',
+        color: 'var(--text-secondary)',
+        padding: '24px',
+        textAlign: 'center',
+      }}>
+        <p style={{ fontSize: '16px', fontWeight: 500 }}>
+          Please access Meeting Agent through PocketMate.
+        </p>
+      </div>
+    );
   }
 
   const activeProcessingCount = processingMeetings.filter((m) => m.status === 'PROCESSING').length;
@@ -275,7 +287,7 @@ function LayoutWrapper({ children }) {
                     display: 'flex',
                     flexDirection: 'column'
                   }}>
-                    <div style={{ padding: '8px 16px', borderBottom: '1px solid var(--border-subtle)', display: 'flex', flexDirection: 'column' }}>
+                    <div style={{ padding: '8px 16px', display: 'flex', flexDirection: 'column' }}>
                       <span style={{ fontSize: '13px', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {user.name}
                       </span>
@@ -283,36 +295,6 @@ function LayoutWrapper({ children }) {
                         {user.role}
                       </span>
                     </div>
-
-                    <button
-                      onClick={() => {
-                        setProfileDropdownOpen(false);
-                        logout();
-                      }}
-                      style={{
-                        padding: '10px 16px',
-                        background: 'transparent',
-                        border: 'none',
-                        color: 'var(--color-critical-text)',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        textAlign: 'left',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px',
-                        transition: 'background var(--transition-fast)'
-                      }}
-                      onMouseOver={(e) => e.currentTarget.style.background = 'var(--bg-tertiary)'}
-                      onMouseOut={(e) => e.currentTarget.style.background = 'transparent'}
-                    >
-                      <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-                        <polyline points="16 17 21 12 16 7" />
-                        <line x1="21" y1="12" x2="9" y2="12" />
-                      </svg>
-                      Sign Out
-                    </button>
                   </div>
                 </>
               )}
